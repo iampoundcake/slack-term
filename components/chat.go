@@ -2,6 +2,7 @@ package components
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -9,7 +10,7 @@ import (
 	"github.com/erroneousboat/termui"
 	runewidth "github.com/mattn/go-runewidth"
 
-	"github.com/erroneousboat/slack-term/config"
+	"github.com/iampoundcake/slack-term/config"
 )
 
 // Chat is the definition of a Chat component
@@ -17,6 +18,23 @@ type Chat struct {
 	List     *termui.List
 	Messages map[string]Message
 	Offset   int
+
+	// Per-token body styles (termui style strings). Empty means "use the
+	// default text style". Set once from the theme in CreateView.
+	StyleMention string
+	StyleLink    string
+	StyleCode    string
+}
+
+// contentTokenRe matches the pieces of a message body we colour individually:
+// `inline code`, <slack links>, bare http(s) URLs, and @mentions. Everything
+// not matched renders with the default text style.
+var contentTokenRe = regexp.MustCompile("`[^`]*`|<[^>]+>|https?://[^\\s]+|@[\\w.\\-']+")
+
+// contentSegment is a run of body text sharing one style ("" = default).
+type contentSegment struct {
+	text  string
+	style string
 }
 
 // CreateChatComponent is the constructor for the Chat struct
@@ -300,26 +318,68 @@ func (c *Chat) MessageToCells(msg Message) []termui.Cell {
 		)
 	}
 
-	// Hack, in order to get the correct fg and bg attributes. This is
-	// because the readAttr function in termui is unexported.
-	txCells := termui.DefaultTxBuilder.Build(
-		msg.GetContent(),
-		termui.ColorDefault, termui.ColorDefault,
-	)
-
-	// Text
-	for _, r := range msg.Content {
-		cells = append(
-			cells,
-			termui.Cell{
-				Ch: r,
-				Fg: txCells[0].Fg,
-				Bg: txCells[0].Bg,
-			},
-		)
+	// Text: colour individual tokens (mentions, links, code) within the body,
+	// falling back to the default text style for everything else.
+	defFg, defBg := styleAttr(msg.StyleText)
+	for _, seg := range c.tokenizeContent(msg.Content) {
+		fg, bg := defFg, defBg
+		if seg.style != "" {
+			fg, bg = styleAttr(seg.style)
+		}
+		for _, r := range seg.text {
+			cells = append(cells, termui.Cell{Ch: r, Fg: fg, Bg: bg})
+		}
 	}
 
 	return cells
+}
+
+// styleAttr resolves a termui style string (e.g. "fg-cyan,bold") to its fg/bg
+// attributes. termui's readAttr is unexported, so we round-trip through the
+// text builder with a throwaway cell to read the attributes back out.
+func styleAttr(style string) (termui.Attribute, termui.Attribute) {
+	cells := termui.DefaultTxBuilder.Build(
+		fmt.Sprintf("[.](%s)", style),
+		termui.ColorDefault, termui.ColorDefault,
+	)
+	if len(cells) == 0 {
+		return termui.ColorDefault, termui.ColorDefault
+	}
+	return cells[0].Fg, cells[0].Bg
+}
+
+// tokenizeContent splits a message body into styled segments, tagging code
+// spans, links and @mentions with their configured styles and leaving the
+// rest unstyled (default text style).
+func (c *Chat) tokenizeContent(content string) []contentSegment {
+	var segs []contentSegment
+	last := 0
+	for _, loc := range contentTokenRe.FindAllStringIndex(content, -1) {
+		if loc[0] > last {
+			segs = append(segs, contentSegment{text: content[last:loc[0]]})
+		}
+		tok := content[loc[0]:loc[1]]
+		segs = append(segs, contentSegment{text: tok, style: c.styleForToken(tok)})
+		last = loc[1]
+	}
+	if last < len(content) {
+		segs = append(segs, contentSegment{text: content[last:]})
+	}
+	return segs
+}
+
+// styleForToken picks the configured style for a matched token by its leading
+// character. Returns "" when that style isn't configured, so it falls back to
+// the default text style.
+func (c *Chat) styleForToken(tok string) string {
+	switch tok[0] {
+	case '`':
+		return c.StyleCode
+	case '@':
+		return c.StyleMention
+	default: // <link> or http(s) URL
+		return c.StyleLink
+	}
 }
 
 // Help shows the usage and key bindings in the chat pane

@@ -3,7 +3,43 @@ slack-term
 
 A [Slack](https://slack.com) client for your terminal.
 
+A fork of [jpbruinsslot/slack-term](https://github.com/jpbruinsslot/slack-term)
+(module was `erroneousboat/slack-term`), revived after Slack retired the RTM API
+and given terminal-native navigation upgrades.
+
 ![Screenshot](/screenshot.png?raw=true)
+
+## What's different in this fork
+
+Upstream stopped working once Slack removed the legacy RTM API and tokens. This
+fork modernizes auth and rethinks navigation for people with a lot of
+conversations:
+
+- **User-token auth (`xoxp-`)** — acts as *you*: sees every conversation you're
+  in and posts as you. RTM is gone, so new messages are discovered by
+  lightweight polling (~2s) of the channel you're viewing. (A Socket Mode/bot
+  approach was tried and rejected — a bot only sees channels it's invited to and
+  posts as itself.)
+- **Sectioned "Messages" rail** — grouped under **Recently**, **Channels**,
+  **DMs**, and **Multi-person DMs**, with header-skipping cursor movement.
+- **Readable group-DM names** — Slack's internal `mpdm-you--alice--bob-1` renders
+  as `alice, bob`.
+- **Collapsible sections** — multi-person DMs (often hundreds) start collapsed
+  with a count; `z` toggles the current section, `Z` expands all.
+- **Fast navigation** — `Ctrl-f`/`Ctrl-b` page the list, `}`/`{` jump between
+  sections.
+- **Scoped search** — `/#term` channels, `/@term` DMs, `/%term` group DMs; plain
+  `/term` searches everything (auto-expanding collapsed sections).
+- **Message-body colors** — distinct theme colors for `@mentions`, links, and
+  `` `code` ``.
+- **Persistent Shortcuts panel** — an always-visible cheatsheet; the Threads
+  panel stacks beneath it when a channel has threads.
+- **Headless subcommands** — `slack-term send <channel> <msg> [thread-ts]` posts
+  a message; `slack-term stream <channel>` emits new messages as JSONL for
+  scripts and agents.
+
+**Setup differs from upstream** (you provide a Slack user token) — see
+[SETUP.md](SETUP.md).
 
 Installation
 ------------
@@ -21,12 +57,8 @@ $ mv slack-term /usr/local/bin
 
 #### Via Go
 
-If you want, you can also get `slack-term` via Go:
-
 ```bash
-$ go get -u github.com/erroneousboat/slack-term
-$ cd $GOPATH/src/github.com/erroneousboat/slack-term
-$ go install .
+$ go install github.com/iampoundcake/slack-term@latest
 ```
 
 #### Via docker

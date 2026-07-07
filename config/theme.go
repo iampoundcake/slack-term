@@ -20,6 +20,9 @@ type Message struct {
 	Name       string `json:"name"`
 	Thread     string `json:"thread"`
 	Text       string `json:"text"`
+	Mention    string `json:"mention"` // @mentions within the message body
+	Link       string `json:"link"`    // URLs / <links> within the body
+	Code       string `json:"code"`    // `inline code` and ```blocks```
 	TimeFormat string `json:"time_format"`
 }
 

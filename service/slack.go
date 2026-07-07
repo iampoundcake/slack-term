@@ -15,14 +15,13 @@ import (
 
 	"github.com/slack-go/slack"
 
-	"github.com/erroneousboat/slack-term/components"
-	"github.com/erroneousboat/slack-term/config"
+	"github.com/iampoundcake/slack-term/components"
+	"github.com/iampoundcake/slack-term/config"
 )
 
 type SlackService struct {
 	Config          *config.Config
 	Client          *slack.Client
-	RTM             *slack.RTM
 	Conversations   []slack.Channel
 	UserCache       map[string]string
 	ThreadCache     map[string]string
@@ -30,8 +29,11 @@ type SlackService struct {
 	CurrentUsername string
 }
 
-// NewSlackService is the constructor for the SlackService and will initialize
-// the RTM and a Client
+// NewSlackService is the constructor for the SlackService. It authenticates
+// with a Slack user token (xoxp-...), so the client acts as the user: it can
+// see every conversation the user is in and posts messages as the user. New
+// messages are picked up by polling (see GetMessagesSince) rather than a
+// real-time socket, because user tokens cannot drive Socket Mode.
 func NewSlackService(config *config.Config) (*SlackService, error) {
 	svc := &SlackService{
 		Config:      config,
@@ -48,10 +50,6 @@ func NewSlackService(config *config.Config) (*SlackService, error) {
 		return nil, errors.New("not able to authorize client, check your connection and if your slack-token is set correctly")
 	}
 	svc.CurrentUserID = authTest.UserID
-
-	// Create RTM
-	svc.RTM = svc.Client.NewRTM()
-	go svc.RTM.ManageConnection()
 
 	// Creation of user cache this speeds up
 	// the uncovering of usernames of messages
@@ -80,7 +78,7 @@ func (s *SlackService) GetChannels() ([]components.ChannelItem, error) {
 	// Initial request
 	initChans, initCur, err := s.Client.GetConversations(
 		&slack.GetConversationsParameters{
-			ExcludeArchived: "true",
+			ExcludeArchived: true,
 			Limit:           1000,
 			Types: []string{
 				"public_channel",
@@ -102,7 +100,7 @@ func (s *SlackService) GetChannels() ([]components.ChannelItem, error) {
 		channels, cursor, err := s.Client.GetConversations(
 			&slack.GetConversationsParameters{
 				Cursor:          nextCur,
-				ExcludeArchived: "true",
+				ExcludeArchived: true,
 				Limit:           1000,
 				Types: []string{
 					"public_channel",
@@ -138,64 +136,16 @@ func (s *SlackService) GetChannels() ([]components.ChannelItem, error) {
 	for _, chn := range slackChans {
 		chanItem := s.createChannelItem(chn)
 
-		if chn.IsChannel {
-			if !chn.IsMember {
-				continue
-			}
-
-			chanItem.Type = components.ChannelTypeChannel
-
-			if chn.UnreadCount > 0 {
-				chanItem.Notification = true
-			}
-
-			buckets[0][chn.ID] = &tempChan{
-				channelItem:  chanItem,
-				slackChannel: chn,
-			}
-		}
-
-		if chn.IsGroup {
-			if !chn.IsMember {
-				continue
-			}
-
-			// This is done because MpIM channels are also considered groups
-			if chn.IsMpIM {
-				if !chn.IsOpen {
-					continue
-				}
-
-				chanItem.Type = components.ChannelTypeMpIM
-
-				if chn.UnreadCount > 0 {
-					chanItem.Notification = true
-				}
-
-				buckets[2][chn.ID] = &tempChan{
-					channelItem:  chanItem,
-					slackChannel: chn,
-				}
-			} else {
-
-				chanItem.Type = components.ChannelTypeGroup
-
-				if chn.UnreadCount > 0 {
-					chanItem.Notification = true
-				}
-
-				buckets[1][chn.ID] = &tempChan{
-					channelItem:  chanItem,
-					slackChannel: chn,
-				}
-			}
-		}
-
-		// NOTE: user presence is set in the event handler by the function
-		// `actionSetPresenceAll`, that is why we set the presence to away
-		if chn.IsIM {
-			// Check if user is deleted, we do this by checking the user id,
-			// and see if we have the user in the UserCache
+		// Categorise by the most specific flag first. Slack can report a
+		// multi-person DM with IsChannel=true and IsGroup=false, so checking
+		// IsChannel first would mis-bucket mpims as regular channels (and
+		// skip the name prettifier). Priority IM -> MpIM -> Group -> Channel
+		// avoids that.
+		switch {
+		case chn.IsIM:
+			// NOTE: user presence is set in the event handler by the function
+			// `actionSetPresenceAll`, that is why we set the presence to away.
+			// Check if the user is deleted by seeing if we have them cached.
 			name, ok := s.UserCache[chn.User]
 			if !ok {
 				continue
@@ -210,6 +160,51 @@ func (s *SlackService) GetChannels() ([]components.ChannelItem, error) {
 			}
 
 			buckets[3][chn.User] = &tempChan{
+				channelItem:  chanItem,
+				slackChannel: chn,
+			}
+
+		case chn.IsMpIM:
+			chanItem.Type = components.ChannelTypeMpIM
+			chanItem.Name = prettifyMpIMName(chn.Name, s.CurrentUsername)
+
+			if chn.UnreadCount > 0 {
+				chanItem.Notification = true
+			}
+
+			buckets[2][chn.ID] = &tempChan{
+				channelItem:  chanItem,
+				slackChannel: chn,
+			}
+
+		case chn.IsGroup:
+			if !chn.IsMember {
+				continue
+			}
+
+			chanItem.Type = components.ChannelTypeGroup
+
+			if chn.UnreadCount > 0 {
+				chanItem.Notification = true
+			}
+
+			buckets[1][chn.ID] = &tempChan{
+				channelItem:  chanItem,
+				slackChannel: chn,
+			}
+
+		case chn.IsChannel:
+			if !chn.IsMember {
+				continue
+			}
+
+			chanItem.Type = components.ChannelTypeChannel
+
+			if chn.UnreadCount > 0 {
+				chanItem.Notification = true
+			}
+
+			buckets[0][chn.ID] = &tempChan{
 				channelItem:  chanItem,
 				slackChannel: chn,
 			}
@@ -265,30 +260,12 @@ func (s *SlackService) SetUserAsActive() {
 	s.Client.SetUserPresence("auto")
 }
 
-// MarkAsRead will set the channel as read
+// MarkAsRead will set the channel as read. The modern conversations API
+// unifies read marks across channels, groups, IMs and MPIMs into a single
+// endpoint, so all conversation types are handled identically.
 func (s *SlackService) MarkAsRead(channelItem components.ChannelItem) {
-	switch channelItem.Type {
-	case components.ChannelTypeChannel:
-		s.Client.SetChannelReadMark(
-			channelItem.ID, fmt.Sprintf("%f",
-				float64(time.Now().Unix())),
-		)
-	case components.ChannelTypeGroup:
-		s.Client.SetGroupReadMark(
-			channelItem.ID, fmt.Sprintf("%f",
-				float64(time.Now().Unix())),
-		)
-	case components.ChannelTypeMpIM:
-		s.Client.MarkIMChannel(
-			channelItem.ID, fmt.Sprintf("%f",
-				float64(time.Now().Unix())),
-		)
-	case components.ChannelTypeIM:
-		s.Client.MarkIMChannel(
-			channelItem.ID, fmt.Sprintf("%f",
-				float64(time.Now().Unix())),
-		)
-	}
+	ts := fmt.Sprintf("%f", float64(time.Now().Unix()))
+	s.Client.MarkConversation(channelItem.ID, ts)
 }
 
 // SendMessage will send a message to a particular channel
@@ -502,7 +479,7 @@ func (s *SlackService) CreateMessage(message slack.Message, channelID string) co
 					name = message.Username
 					s.UserCache[message.BotID] = message.Username
 				} else {
-					bot, err := s.Client.GetBotInfo(message.BotID)
+					bot, err := s.Client.GetBotInfo(slack.GetBotInfoParameters{Bot: message.BotID})
 					if err != nil {
 						name = "unkown"
 						s.UserCache[message.BotID] = name
@@ -753,19 +730,32 @@ func (s *SlackService) CreateMessageFromFiles(files []slack.File) []components.M
 	return msgs
 }
 
-func (s *SlackService) CreateMessageFromMessageEvent(message *slack.MessageEvent, channelID string) (components.Message, error) {
-	msg := slack.Message{Msg: message.Msg}
-
-	switch message.SubType {
-	case "message_changed":
-		// Append (edited) when an edited message is received
-		msg = slack.Message{Msg: *message.SubMessage}
-		msg.Text = fmt.Sprintf("%s (edited)", msg.Text)
-	case "message_replied":
-		return components.Message{}, errors.New("ignoring reply events")
+// GetMessagesSince returns the messages in a channel newer than the given
+// timestamp (exclusive), oldest first, alongside the raw Slack messages so
+// callers can inspect the sender. It is the basis for polling: user tokens
+// cannot use Socket Mode, so new messages are discovered by repeatedly asking
+// for everything after the last timestamp we've seen.
+func (s *SlackService) GetMessagesSince(channelID string, oldest string) ([]components.Message, []slack.Message, error) {
+	history, err := s.Client.GetConversationHistory(&slack.GetConversationHistoryParameters{
+		ChannelID: channelID,
+		Oldest:    oldest,
+		Inclusive: false,
+		Limit:     50,
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 
-	return s.CreateMessage(msg, channelID), nil
+	// history.Messages is newest-first; reverse so the newest ends up last.
+	var messages []components.Message
+	var raw []slack.Message
+	for i := len(history.Messages) - 1; i >= 0; i-- {
+		m := history.Messages[i]
+		messages = append(messages, s.CreateMessage(m, channelID))
+		raw = append(raw, m)
+	}
+
+	return messages, raw, nil
 }
 
 // parseMessage will parse a message string and find and replace:
@@ -843,6 +833,36 @@ func parseEmoji(msg string) string {
 			return code
 		},
 	)
+}
+
+// prettifyMpIMName turns Slack's internal multi-person DM name, e.g.
+// "mpdm-joe--alice.smith--bob-1", into a readable member list
+// ("alice.smith, bob"), dropping the current user's own name. Falls back to
+// the raw name when it doesn't match the expected pattern.
+func prettifyMpIMName(name, currentUser string) string {
+	trimmed := strings.TrimPrefix(name, "mpdm-")
+	if trimmed == name {
+		return name
+	}
+
+	// Strip the trailing "-<digits>" disambiguator
+	if i := strings.LastIndex(trimmed, "-"); i != -1 {
+		if _, err := strconv.Atoi(trimmed[i+1:]); err == nil {
+			trimmed = trimmed[:i]
+		}
+	}
+
+	var names []string
+	for _, p := range strings.Split(trimmed, "--") {
+		if p != "" && p != currentUser {
+			names = append(names, p)
+		}
+	}
+	if len(names) == 0 {
+		return name
+	}
+
+	return strings.Join(names, ", ")
 }
 
 func (s *SlackService) createChannelItem(chn slack.Channel) components.ChannelItem {

@@ -10,8 +10,8 @@ import (
 	"github.com/erroneousboat/termui"
 	termbox "github.com/nsf/termbox-go"
 
-	"github.com/erroneousboat/slack-term/context"
-	"github.com/erroneousboat/slack-term/handlers"
+	"github.com/iampoundcake/slack-term/context"
+	"github.com/iampoundcake/slack-term/handlers"
 )
 
 const (
@@ -26,13 +26,17 @@ VERSION:
     %s
 
 WEBSITE:
-    https://github.com/erroneousboat/slack-term
+    https://github.com/iampoundcake/slack-term
 
 GLOBAL OPTIONS:
    -config [path-to-config-file]
-   -token [slack-token]
+   -token [slack-user-token]
    -debug
    -help, -h
+
+SUBCOMMANDS:
+   stream [channel-id]            poll a channel and print new messages as JSONL
+   send [channel-id] [message]    post a message (optionally [thread-ts] to reply)
 `
 )
 
@@ -60,7 +64,7 @@ func init() {
 		&flgToken,
 		"token",
 		"",
-		"the slack token",
+		"the slack user token (xoxp-...)",
 	)
 
 	flag.BoolVar(
@@ -78,6 +82,17 @@ func init() {
 }
 
 func main() {
+	// Headless subcommands run without the terminal user interface, sharing
+	// the same config/token resolution and Slack service as the TUI.
+	switch flag.Arg(0) {
+	case "send":
+		runSend(flag.Args()[1:])
+		return
+	case "stream":
+		runStream(flag.Args()[1:])
+		return
+	}
+
 	// Start terminal user interface
 	err := termui.Init()
 	if err != nil {

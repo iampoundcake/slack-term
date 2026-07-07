@@ -10,9 +10,9 @@ import (
 	"github.com/erroneousboat/termui"
 	termbox "github.com/nsf/termbox-go"
 
-	"github.com/erroneousboat/slack-term/config"
-	"github.com/erroneousboat/slack-term/service"
-	"github.com/erroneousboat/slack-term/views"
+	"github.com/iampoundcake/slack-term/config"
+	"github.com/iampoundcake/slack-term/service"
+	"github.com/iampoundcake/slack-term/views"
 )
 
 const (
@@ -38,6 +38,28 @@ type AppContext struct {
 	Notify     *notificator.Notificator
 }
 
+// LoadConfig loads the config file and resolves the Slack user token, giving
+// precedence to the config file, then the command-line flag, then the
+// environment variable. It is shared by the interactive TUI and the headless
+// (stream/send) entry points so token resolution stays consistent.
+func LoadConfig(flgConfig, flgToken string) (*config.Config, error) {
+	cfg, err := config.NewConfig(flgConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	// User token: config file > flag > environment
+	if cfg.SlackToken == "" {
+		if flgToken != "" {
+			cfg.SlackToken = flgToken
+		} else {
+			cfg.SlackToken = os.Getenv("SLACK_TOKEN")
+		}
+	}
+
+	return cfg, nil
+}
+
 // CreateAppContext creates an application context which can be passed
 // and referenced througout the application
 func CreateAppContext(flgConfig string, flgToken string, flgDebug bool, version string, usage string) (*AppContext, error) {
@@ -50,20 +72,10 @@ func CreateAppContext(flgConfig string, flgToken string, flgDebug bool, version 
 	// Loading screen
 	views.Loading()
 
-	// Load config
-	config, err := config.NewConfig(flgConfig)
+	// Load config and resolve token
+	config, err := LoadConfig(flgConfig, flgToken)
 	if err != nil {
 		return nil, err
-	}
-
-	// When slack token isn't set in the config file, we'll check
-	// the command-line flag or the environment variable
-	if config.SlackToken == "" {
-		if flgToken != "" {
-			config.SlackToken = flgToken
-		} else {
-			config.SlackToken = os.Getenv("SLACK_TOKEN")
-		}
 	}
 
 	// Create desktop notifier
@@ -89,49 +101,9 @@ func CreateAppContext(flgConfig string, flgToken string, flgDebug bool, version 
 		return nil, err
 	}
 
-	columns := []*termui.Row{
-		termui.NewCol(config.SidebarWidth, 0, view.Channels),
-	}
-
-	threads := false
-	if len(view.Threads.ChannelItems) > 0 {
-		threads = true
-	}
-
-	// Setup the interface
-	if threads && flgDebug {
-		columns = append(
-			columns,
-			[]*termui.Row{
-				termui.NewCol(config.MainWidth-config.ThreadsWidth-3, 0, view.Chat),
-				termui.NewCol(config.ThreadsWidth, 0, view.Threads),
-				termui.NewCol(3, 0, view.Debug),
-			}...,
-		)
-	} else if threads {
-		columns = append(
-			columns,
-			[]*termui.Row{
-				termui.NewCol(config.MainWidth-config.ThreadsWidth, 0, view.Chat),
-				termui.NewCol(config.ThreadsWidth, 0, view.Threads),
-			}...,
-		)
-	} else if flgDebug {
-		columns = append(
-			columns,
-			[]*termui.Row{
-				termui.NewCol(config.MainWidth-5, 0, view.Chat),
-				termui.NewCol(config.MainWidth-6, 0, view.Debug),
-			}...,
-		)
-	} else {
-		columns = append(
-			columns,
-			[]*termui.Row{
-				termui.NewCol(config.MainWidth, 0, view.Chat),
-			}...,
-		)
-	}
+	threads := len(view.Threads.ChannelItems) > 0
+	availHeight := termui.TermHeight() - view.Input.Par.Height
+	columns := views.BuildColumns(view, config, threads, flgDebug, availHeight)
 
 	termui.Body.AddRows(
 		termui.NewRow(columns...),

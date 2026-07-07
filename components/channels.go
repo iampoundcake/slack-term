@@ -3,6 +3,7 @@ package components
 import (
 	"fmt"
 	"html"
+	"strings"
 
 	"github.com/erroneousboat/termui"
 	"github.com/lithammer/fuzzysearch/fuzzy"
@@ -24,6 +25,19 @@ const (
 	ChannelTypeGroup   = "group"
 	ChannelTypeIM      = "im"
 	ChannelTypeMpIM    = "mpim"
+
+	// ChannelTypeHeader marks a non-selectable section divider row in the
+	// channel list (e.g. "Channels", "DMs"). The cursor skips these.
+	ChannelTypeHeader = "header"
+
+	// maxRecent caps how many recently-opened conversations are shown.
+	maxRecent = 8
+
+	// Section titles for the grouped channel list.
+	SectionRecently = "Recently"
+	SectionChannels = "Channels"
+	SectionDMs      = "DMs"
+	SectionMpDMs    = "Multi-person DMs"
 )
 
 type ChannelItem struct {
@@ -35,6 +49,11 @@ type ChannelItem struct {
 	Presence     string
 	Notification bool
 
+	// Header-row fields (Type == ChannelTypeHeader): whether the section is
+	// collapsed and how many items it holds.
+	Collapsed bool
+	Count     int
+
 	StylePrefix string
 	StyleIcon   string
 	StyleText   string
@@ -43,7 +62,20 @@ type ChannelItem struct {
 // ToString will set the label of the channel, how it will be
 // displayed on screen. Based on the type, different icons are
 // shown, as well as an optional notification icon.
+func (c ChannelItem) IsHeader() bool {
+	return c.Type == ChannelTypeHeader
+}
+
 func (c ChannelItem) ToString() string {
+	// Section headers render as a distinct, bold divider row. Collapsed
+	// sections show an item count so hidden rows stay discoverable.
+	if c.IsHeader() {
+		if c.Collapsed {
+			return fmt.Sprintf("[▸ %s (%d)](fg-cyan,bold)", strings.ToUpper(c.Name), c.Count)
+		}
+		return fmt.Sprintf("[▾ %s](fg-cyan,bold)", strings.ToUpper(c.Name))
+	}
+
 	var prefix string
 	if c.Notification {
 		prefix = IconNotification
@@ -97,7 +129,11 @@ func (c ChannelItem) GetChannelName() string {
 
 // Channels is the definition of a Channels component
 type Channels struct {
-	ChannelItems    []ChannelItem
+	ChannelItems    []ChannelItem   // rendered rows, including section headers
+	baseChannels    []ChannelItem   // canonical channels (no headers), grouped
+	recentIDs       []string        // IDs of recently opened channels, newest first
+	sectioned       bool            // group into sections (channels rail only, not threads)
+	collapsed       map[string]bool // section title -> hidden
 	List            *termui.List
 	SelectedChannel int // index of which channel is selected from the List
 	Offset          int // from what offset are channels rendered
@@ -107,13 +143,18 @@ type Channels struct {
 	SearchPosition int   // current position of a search match
 }
 
-// CreateChannels is the constructor for the Channels component
+// CreateChannels is the constructor for the Channels component. Only this
+// constructor enables sectioning; the Threads panel builds a bare &Channels{}
+// and stays a flat list. Multi-person DMs start collapsed: they're the
+// noisiest and least-used conversation type.
 func CreateChannelsComponent(height int) *Channels {
 	channels := &Channels{
-		List: termui.NewList(),
+		List:      termui.NewList(),
+		sectioned: true,
+		collapsed: map[string]bool{SectionMpDMs: true},
 	}
 
-	channels.List.BorderLabel = "Channels"
+	channels.List.BorderLabel = "Messages"
 	channels.List.Height = height
 
 	channels.SelectedChannel = 0
@@ -201,22 +242,249 @@ func (c *Channels) SetY(y int) {
 	c.List.SetY(y)
 }
 
+// SetChannels stores the channels, groups them into sections, builds the
+// rendered list and puts the cursor on the first real (non-header) row.
 func (c *Channels) SetChannels(channels []ChannelItem) {
-	c.ChannelItems = channels
+	c.baseChannels = channels
+	c.rebuild()
+	c.SelectedChannel = c.firstSelectable()
+	c.CursorPosition = c.List.InnerBounds().Min.Y
+	c.Offset = 0
 }
 
-func (c *Channels) MarkAsRead(channelID int) {
-	c.ChannelItems[channelID].Notification = false
+// newHeader builds a non-selectable section divider row. The section title
+// doubles as the row ID (Slack IDs can't collide with these).
+func newHeader(name string) ChannelItem {
+	return ChannelItem{Type: ChannelTypeHeader, ID: name, Name: name}
+}
+
+// rebuild reconstructs ChannelItems from baseChannels: a "Recently" section
+// (channels opened this session, newest first) followed by Channels, DMs and
+// Multi-person DMs. Empty sections (and their headers) are omitted; collapsed
+// sections show only their header with an item count. Unsectioned components
+// (the Threads panel) render baseChannels as-is.
+func (c *Channels) rebuild() {
+	if !c.sectioned {
+		c.ChannelItems = c.baseChannels
+		return
+	}
+
+	byID := make(map[string]ChannelItem, len(c.baseChannels))
+	for _, ch := range c.baseChannels {
+		byID[ch.ID] = ch
+	}
+
+	var channels, dms, mpdms []ChannelItem
+	for _, ch := range c.baseChannels {
+		switch ch.Type {
+		case ChannelTypeIM:
+			dms = append(dms, ch)
+		case ChannelTypeMpIM:
+			mpdms = append(mpdms, ch)
+		default: // public + private channels
+			channels = append(channels, ch)
+		}
+	}
+
+	var recent []ChannelItem
+	for _, id := range c.recentIDs {
+		if ch, ok := byID[id]; ok {
+			recent = append(recent, ch)
+		}
+	}
+
+	items := make([]ChannelItem, 0, len(c.baseChannels)+4)
+	addSection := func(title string, list []ChannelItem) {
+		if len(list) == 0 {
+			return
+		}
+		header := newHeader(title)
+		header.Collapsed = c.collapsed[title]
+		header.Count = len(list)
+		items = append(items, header)
+		if !header.Collapsed {
+			items = append(items, list...)
+		}
+	}
+	addSection(SectionRecently, recent)
+	addSection(SectionChannels, channels)
+	addSection(SectionDMs, dms)
+	addSection(SectionMpDMs, mpdms)
+
+	c.ChannelItems = items
+}
+
+// reselect puts the selection back on the given channel ID if it's still
+// visible (preferring the last copy, i.e. the home section), falling back to
+// the first selectable row.
+func (c *Channels) reselect(channelID string) {
+	target := -1
+	if channelID != "" {
+		for i, item := range c.ChannelItems {
+			if !item.IsHeader() && item.ID == channelID {
+				target = i
+			}
+		}
+	}
+	if target < 0 {
+		target = c.firstSelectable()
+	}
+	c.GotoPosition(target)
+}
+
+// hasSelectable reports whether any non-header row is visible.
+func (c *Channels) hasSelectable() bool {
+	for _, item := range c.ChannelItems {
+		if !item.IsHeader() {
+			return true
+		}
+	}
+	return false
+}
+
+// ToggleCurrentSection collapses or expands the section the selection is in.
+// A toggle that would leave no selectable rows at all is reverted, so the
+// cursor can never be stranded on a header.
+func (c *Channels) ToggleCurrentSection() {
+	if !c.sectioned || len(c.ChannelItems) == 0 {
+		return
+	}
+
+	var curID string
+	if sel := c.GetSelectedChannel(); !sel.IsHeader() {
+		curID = sel.ID
+	}
+
+	title := c.ChannelItems[c.currentSectionHeader()].Name
+	c.collapsed[title] = !c.collapsed[title]
+	c.rebuild()
+
+	if !c.hasSelectable() {
+		// Revert: hiding this section left nothing to select.
+		c.collapsed[title] = !c.collapsed[title]
+		c.rebuild()
+	}
+
+	c.reselect(curID)
+}
+
+// ExpandAll expands every collapsed section, keeping the selection in place.
+func (c *Channels) ExpandAll() {
+	if !c.sectioned {
+		return
+	}
+
+	changed := false
+	for title, hidden := range c.collapsed {
+		if hidden {
+			c.collapsed[title] = false
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+
+	var curID string
+	if len(c.ChannelItems) > 0 {
+		if sel := c.GetSelectedChannel(); !sel.IsHeader() {
+			curID = sel.ID
+		}
+	}
+	c.rebuild()
+	c.reselect(curID)
+}
+
+// MarkRecentlyOpened records that a channel was opened, moving it to the top of
+// the Recently section, then rebuilds and keeps the cursor on that channel
+// (preferring its home-section copy so navigation stays put).
+func (c *Channels) MarkRecentlyOpened(channelID string) {
+	ids := []string{channelID}
+	for _, id := range c.recentIDs {
+		if id != channelID {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) > maxRecent {
+		ids = ids[:maxRecent]
+	}
+	c.recentIDs = ids
+
+	c.rebuild()
+
+	// Reselect by ID, preferring the last (home-section) copy so the cursor
+	// doesn't jump up into the Recently duplicate.
+	target := -1
+	for i, item := range c.ChannelItems {
+		if !item.IsHeader() && item.ID == channelID {
+			target = i
+		}
+	}
+	if target >= 0 {
+		c.GotoPosition(target)
+	}
+}
+
+// firstSelectable returns the index of the first non-header row (or 0).
+func (c *Channels) firstSelectable() int {
+	for i, item := range c.ChannelItems {
+		if !item.IsHeader() {
+			return i
+		}
+	}
+	return 0
+}
+
+// lastSelectable returns the index of the last non-header row (or 0).
+func (c *Channels) lastSelectable() int {
+	for i := len(c.ChannelItems) - 1; i >= 0; i-- {
+		if !c.ChannelItems[i].IsHeader() {
+			return i
+		}
+	}
+	return 0
+}
+
+// MarkAsRead clears the notification on the channel at the given rendered
+// index, across every copy of it (Recently + home section) and the canonical
+// entry.
+func (c *Channels) MarkAsRead(index int) {
+	if index < 0 || index >= len(c.ChannelItems) {
+		return
+	}
+	c.setNotification(c.ChannelItems[index].ID, false)
 }
 
 func (c *Channels) MarkAsUnread(channelID string) {
-	index := c.FindChannel(channelID)
-	c.ChannelItems[index].Notification = true
+	c.setNotification(channelID, true)
+}
+
+// setNotification updates the notification flag on all copies of a channel
+// (rendered list + canonical list) so duplicated rows stay in sync.
+func (c *Channels) setNotification(channelID string, on bool) {
+	for i := range c.ChannelItems {
+		if c.ChannelItems[i].ID == channelID {
+			c.ChannelItems[i].Notification = on
+		}
+	}
+	for i := range c.baseChannels {
+		if c.baseChannels[i].ID == channelID {
+			c.baseChannels[i].Notification = on
+		}
+	}
 }
 
 func (c *Channels) SetPresence(channelID string, presence string) {
-	index := c.FindChannel(channelID)
-	c.ChannelItems[index].Presence = presence
+	for i := range c.ChannelItems {
+		if c.ChannelItems[i].ID == channelID {
+			c.ChannelItems[i].Presence = presence
+		}
+	}
+	for i := range c.baseChannels {
+		if c.baseChannels[i].ID == channelID {
+			c.baseChannels[i].Presence = presence
+		}
+	}
 }
 
 func (c *Channels) FindChannel(channelID string) int {
@@ -240,87 +508,165 @@ func (c *Channels) GetSelectedChannel() ChannelItem {
 	return c.ChannelItems[c.SelectedChannel]
 }
 
-// MoveCursorUp will decrease the SelectedChannel by 1
+// MoveCursorUp moves to the previous selectable channel, skipping headers.
 func (c *Channels) MoveCursorUp() {
-	if c.SelectedChannel > 0 {
-		c.SetSelectedChannel(c.SelectedChannel - 1)
-		c.ScrollUp()
+	for i := c.SelectedChannel - 1; i >= 0; i-- {
+		if !c.ChannelItems[i].IsHeader() {
+			c.GotoPosition(i)
+			return
+		}
 	}
 }
 
-// MoveCursorDown will increase the SelectedChannel by 1
+// MoveCursorDown moves to the next selectable channel, skipping headers.
 func (c *Channels) MoveCursorDown() {
-	if c.SelectedChannel < len(c.ChannelItems)-1 {
-		c.SetSelectedChannel(c.SelectedChannel + 1)
-		c.ScrollDown()
+	for i := c.SelectedChannel + 1; i < len(c.ChannelItems); i++ {
+		if !c.ChannelItems[i].IsHeader() {
+			c.GotoPosition(i)
+			return
+		}
 	}
 }
 
-// MoveCursorTop will move the cursor to the top of the channels
+// pageSize is the number of visible rows in the channel list.
+func (c *Channels) pageSize() int {
+	n := c.List.InnerBounds().Max.Y - c.List.InnerBounds().Min.Y
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+// PageDown moves the selection down by roughly one visible page, counting only
+// selectable rows (headers don't count and are skipped).
+func (c *Channels) PageDown() {
+	target, moved := c.SelectedChannel, 0
+	for i := c.SelectedChannel + 1; i < len(c.ChannelItems) && moved < c.pageSize(); i++ {
+		if !c.ChannelItems[i].IsHeader() {
+			target = i
+			moved++
+		}
+	}
+	if target != c.SelectedChannel {
+		c.GotoPosition(target)
+	}
+}
+
+// PageUp moves the selection up by roughly one visible page, counting only
+// selectable rows (headers don't count and are skipped).
+func (c *Channels) PageUp() {
+	target, moved := c.SelectedChannel, 0
+	for i := c.SelectedChannel - 1; i >= 0 && moved < c.pageSize(); i-- {
+		if !c.ChannelItems[i].IsHeader() {
+			target = i
+			moved++
+		}
+	}
+	if target != c.SelectedChannel {
+		c.GotoPosition(target)
+	}
+}
+
+// currentSectionHeader returns the index of the header row for the section the
+// selection is in (the nearest header at or before the selection).
+func (c *Channels) currentSectionHeader() int {
+	h := 0
+	for i := 0; i <= c.SelectedChannel && i < len(c.ChannelItems); i++ {
+		if c.ChannelItems[i].IsHeader() {
+			h = i
+		}
+	}
+	return h
+}
+
+// NextSection jumps the selection to the first item of the next section that
+// has visible items (collapsed/empty sections are skipped). Stays put if
+// there is none.
+func (c *Channels) NextSection() {
+	pastHeader := false
+	for i := c.currentSectionHeader() + 1; i < len(c.ChannelItems); i++ {
+		if c.ChannelItems[i].IsHeader() {
+			pastHeader = true
+			continue
+		}
+		if pastHeader {
+			c.GotoPosition(i)
+			return
+		}
+	}
+}
+
+// PrevSection jumps the selection to the first item of the nearest previous
+// section that has visible items (collapsed/empty sections are skipped).
+// Stays put if there is none.
+func (c *Channels) PrevSection() {
+	cur := c.currentSectionHeader()
+	for h := cur - 1; h >= 0; h-- {
+		if !c.ChannelItems[h].IsHeader() {
+			continue
+		}
+		if h+1 < len(c.ChannelItems) && !c.ChannelItems[h+1].IsHeader() {
+			c.GotoPosition(h + 1)
+			return
+		}
+	}
+}
+
+// MoveCursorTop moves to the first selectable channel.
 func (c *Channels) MoveCursorTop() {
-	c.SetSelectedChannel(0)
-	c.CursorPosition = c.List.InnerBounds().Min.Y
-	c.Offset = 0
+	c.GotoPosition(c.firstSelectable())
 }
 
-// MoveCursorBottom will move the cursor to the bottom of the channels
+// MoveCursorBottom moves to the last selectable channel.
 func (c *Channels) MoveCursorBottom() {
-	c.SetSelectedChannel(len(c.ChannelItems) - 1)
-
-	offset := len(c.ChannelItems) - (c.List.InnerBounds().Max.Y - 1)
-
-	if offset < 0 {
-		c.Offset = 0
-		c.CursorPosition = c.SelectedChannel + 1
-	} else {
-		c.Offset = offset
-		c.CursorPosition = c.List.InnerBounds().Max.Y - 1
-	}
-}
-
-// ScrollUp enables us to scroll through the channel list when it overflows
-func (c *Channels) ScrollUp() {
-	// Is cursor at the top of the channel view?
-	if c.CursorPosition == c.List.InnerBounds().Min.Y {
-		if c.Offset > 0 {
-			c.Offset--
-		}
-	} else {
-		c.CursorPosition--
-	}
-}
-
-// ScrollDown enables us to scroll through the channel list when it overflows
-func (c *Channels) ScrollDown() {
-	// Is the cursor at the bottom of the channel view?
-	if c.CursorPosition == c.List.InnerBounds().Max.Y-1 {
-		if c.Offset < len(c.ChannelItems)-1 {
-			c.Offset++
-		}
-	} else {
-		c.CursorPosition++
-	}
+	c.GotoPosition(c.lastSelectable())
 }
 
 // Search will search through the channels to find a channel,
 // when a match has been found the selected channel will then
 // be the channel that has been found
+// Search fuzzy-matches channels by name. A leading sigil scopes the search to
+// one message type: "#" channels, "@" DMs, "%" multi-person DMs; without a
+// sigil everything is searched. Collapsed sections are expanded first so
+// hidden conversations stay findable. A sigil with no term lists the whole
+// type (e.g. "/%" browses all group DMs via n/N).
 func (c *Channels) Search(term string) {
 	c.SearchMatches = make([]int, 0)
 
-	targets := make([]string, 0)
-	for _, c := range c.ChannelItems {
-		targets = append(targets, c.Name)
+	// Make collapsed items findable.
+	c.ExpandAll()
+
+	// Optional scope sigil filters by message type.
+	var types []string
+	switch {
+	case strings.HasPrefix(term, "#"):
+		types, term = []string{ChannelTypeChannel, ChannelTypeGroup}, term[1:]
+	case strings.HasPrefix(term, "@"):
+		types, term = []string{ChannelTypeIM}, term[1:]
+	case strings.HasPrefix(term, "%"):
+		types, term = []string{ChannelTypeMpIM}, term[1:]
 	}
 
-	matches := fuzzy.Find(term, targets)
-
-	for _, m := range matches {
-		for i, item := range c.ChannelItems {
-			if m == item.Name {
-				c.SearchMatches = append(c.SearchMatches, i)
-				break
+	// Match by row index (skipping section headers) so duplicated channel
+	// names in the Recently section don't collapse to a single match.
+	for i, item := range c.ChannelItems {
+		if item.IsHeader() {
+			continue
+		}
+		if types != nil {
+			ok := false
+			for _, t := range types {
+				if item.Type == t {
+					ok = true
+					break
+				}
 			}
+			if !ok {
+				continue
+			}
+		}
+		if term == "" || fuzzy.MatchFold(term, item.Name) {
+			c.SearchMatches = append(c.SearchMatches, i)
 		}
 	}
 

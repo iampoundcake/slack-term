@@ -12,12 +12,11 @@ import (
 	"github.com/0xAX/notificator"
 	"github.com/erroneousboat/termui"
 	termbox "github.com/nsf/termbox-go"
-	"github.com/slack-go/slack"
 
-	"github.com/erroneousboat/slack-term/components"
-	"github.com/erroneousboat/slack-term/config"
-	"github.com/erroneousboat/slack-term/context"
-	"github.com/erroneousboat/slack-term/views"
+	"github.com/iampoundcake/slack-term/components"
+	"github.com/iampoundcake/slack-term/config"
+	"github.com/iampoundcake/slack-term/context"
+	"github.com/iampoundcake/slack-term/views"
 )
 
 var scrollTimer *time.Timer
@@ -42,6 +41,12 @@ var actionMap = map[string]func(*context.AppContext){
 	"channel-down":        actionMoveCursorDownChannels,
 	"channel-top":         actionMoveCursorTopChannels,
 	"channel-bottom":      actionMoveCursorBottomChannels,
+	"channel-page-down":   actionMovePageDownChannels,
+	"channel-page-up":     actionMovePageUpChannels,
+	"channel-next-section": actionNextSectionChannels,
+	"channel-prev-section": actionPrevSectionChannels,
+	"section-toggle":       actionToggleSectionChannels,
+	"section-expand-all":   actionExpandAllChannels,
 	"channel-search-next": actionSearchNextChannels,
 	"channel-search-prev": actionSearchPrevChannels,
 	"channel-jump":        actionJumpChannels,
@@ -114,72 +119,57 @@ func handleMoreTermboxEvents(ctx *context.AppContext, ev termbox.Event) bool {
 	}
 }
 
-// messageHandler will handle events created by the service
+// messageHandler polls the currently selected channel for new messages and
+// renders them. A user token cannot use Socket Mode, so new messages are
+// discovered by asking for everything newer than the last timestamp we've
+// seen, on a short interval.
 func messageHandler(ctx *context.AppContext) {
+	const pollInterval = 2 * time.Second
+
 	go func() {
+		// curChannelID is the channel we're currently polling; since is the
+		// timestamp of the newest message we've already displayed in it.
+		var curChannelID, since string
+
 		for {
-			select {
-			case rtmEvent := <-ctx.Service.RTM.IncomingEvents:
-				switch ev := rtmEvent.Data.(type) {
-				case *slack.MessageEvent:
+			time.Sleep(pollInterval)
 
-					// Construct message
-					msg, err := ctx.Service.CreateMessageFromMessageEvent(ev, ev.Channel)
-					if err != nil {
-						continue
-					}
+			channels := ctx.View.Channels.ChannelItems
+			idx := ctx.View.Channels.SelectedChannel
+			if idx < 0 || idx >= len(channels) || channels[idx].IsHeader() {
+				continue
+			}
+			channelID := channels[idx].ID
 
-					// Add message to the selected channel
-					if ev.Channel == ctx.View.Channels.ChannelItems[ctx.View.Channels.SelectedChannel].ID {
+			// On entering a channel its history is already loaded by the
+			// channel switch, so start the cursor at "now": polling then only
+			// adds messages that arrive while we're viewing it, avoiding
+			// duplicates when revisiting a channel.
+			if channelID != curChannelID {
+				curChannelID = channelID
+				since = fmt.Sprintf("%d.000000", time.Now().Unix())
+				continue
+			}
 
-						// Get the thread timestamp of the event, we need to
-						// check the previous message as well, because edited
-						// message don't have the thread timestamp
-						var threadTimestamp string
-						if ev.ThreadTimestamp != "" {
-							threadTimestamp = ev.ThreadTimestamp
-						} else if ev.PreviousMessage != nil && ev.PreviousMessage.ThreadTimestamp != "" {
-							threadTimestamp = ev.PreviousMessage.ThreadTimestamp
-						} else {
-							threadTimestamp = ""
-						}
+			messages, raw, err := ctx.Service.GetMessagesSince(channelID, since)
+			if err != nil || len(messages) == 0 {
+				continue
+			}
 
-						// When timestamp isn't set this is a thread reply,
-						// handle as such
-						if threadTimestamp != "" {
-							ctx.View.Chat.AddReply(threadTimestamp, msg)
-						} else if threadTimestamp == "" && ctx.Focus == context.ChatFocus {
-							ctx.View.Chat.AddMessage(msg)
-						}
+			// Advance the cursor to the newest message's timestamp.
+			since = raw[len(raw)-1].Timestamp
 
-						// we (mis)use actionChangeChannel, to rerender, the
-						// view when a new thread has been started
-						if ctx.View.Chat.IsNewThread(threadTimestamp) {
-							actionChangeChannel(ctx)
-						} else {
-							termui.Render(ctx.View.Chat)
-						}
+			for i, msg := range messages {
+				if ctx.Focus == context.ChatFocus {
+					ctx.View.Chat.AddMessage(msg)
+				}
 
-						// TODO: set Chat.Offset to 0, to automatically scroll
-						// down?
-					}
-
-					// Set new message indicator for channel, I'm leaving
-					// this here because I also want to be notified when
-					// I'm currently in a channel but not in the terminal
-					// window (tmux). But only create a notification when
-					// it comes from someone else but the current user.
-					if ev.User != ctx.Service.CurrentUserID {
-						actionNewMessage(ctx, ev)
-					}
-				case *slack.PresenceChangeEvent:
-					actionSetPresence(ctx, ev.User, ev.Presence)
-				case *slack.RTMError:
-					ctx.View.Debug.Println(
-						ev.Error(),
-					)
+				// Notify for messages from someone other than the user.
+				if raw[i].User != "" && raw[i].User != ctx.Service.CurrentUserID {
+					actionNewMessage(ctx, channelID, raw[i].Text)
 				}
 			}
+			termui.Render(ctx.View.Chat)
 		}
 	}()
 }
@@ -233,43 +223,8 @@ func actionRedrawGrid(ctx *context.AppContext, threads bool, debug bool) {
 	termui.Body.BgColor = termui.ThemeAttr("bg")
 	termui.Body.Width = termui.TermWidth()
 
-	columns := []*termui.Row{
-		termui.NewCol(ctx.Config.SidebarWidth, 0, ctx.View.Channels),
-	}
-
-	if threads && debug {
-		columns = append(
-			columns,
-			[]*termui.Row{
-				termui.NewCol(ctx.Config.MainWidth-ctx.Config.ThreadsWidth-3, 0, ctx.View.Chat),
-				termui.NewCol(ctx.Config.ThreadsWidth, 0, ctx.View.Threads),
-				termui.NewCol(3, 0, ctx.View.Debug),
-			}...,
-		)
-	} else if threads {
-		columns = append(
-			columns,
-			[]*termui.Row{
-				termui.NewCol(ctx.Config.MainWidth-ctx.Config.ThreadsWidth, 0, ctx.View.Chat),
-				termui.NewCol(ctx.Config.ThreadsWidth, 0, ctx.View.Threads),
-			}...,
-		)
-	} else if debug {
-		columns = append(
-			columns,
-			[]*termui.Row{
-				termui.NewCol(ctx.Config.MainWidth-5, 0, ctx.View.Chat),
-				termui.NewCol(ctx.Config.MainWidth-6, 0, ctx.View.Debug),
-			}...,
-		)
-	} else {
-		columns = append(
-			columns,
-			[]*termui.Row{
-				termui.NewCol(ctx.Config.MainWidth, 0, ctx.View.Chat),
-			}...,
-		)
-	}
+	availHeight := termui.TermHeight() - ctx.View.Input.Par.Height
+	columns := views.BuildColumns(ctx.View, ctx.Config, threads, debug, availHeight)
 
 	termui.Body.AddRows(
 		termui.NewRow(columns...),
@@ -481,6 +436,111 @@ func actionMoveCursorDownChannels(ctx *context.AppContext) {
 	}()
 }
 
+// actionMovePageDownChannels pages the channel list down. Like the per-item
+// moves, it debounces the actual channel change so fast paging is smooth.
+func actionMovePageDownChannels(ctx *context.AppContext) {
+	go func() {
+		if scrollTimer != nil {
+			scrollTimer.Stop()
+		}
+
+		ctx.View.Channels.PageDown()
+		termui.Render(ctx.View.Channels)
+
+		scrollTimer = time.NewTimer(time.Second / 4)
+		<-scrollTimer.C
+
+		actionChangeChannel(ctx)
+	}()
+}
+
+// actionMovePageUpChannels pages the channel list up.
+func actionMovePageUpChannels(ctx *context.AppContext) {
+	go func() {
+		if scrollTimer != nil {
+			scrollTimer.Stop()
+		}
+
+		ctx.View.Channels.PageUp()
+		termui.Render(ctx.View.Channels)
+
+		scrollTimer = time.NewTimer(time.Second / 4)
+		<-scrollTimer.C
+
+		actionChangeChannel(ctx)
+	}()
+}
+
+// actionNextSectionChannels jumps to the first item of the next section
+// (message type), debouncing the channel change like the other moves.
+func actionNextSectionChannels(ctx *context.AppContext) {
+	go func() {
+		if scrollTimer != nil {
+			scrollTimer.Stop()
+		}
+
+		ctx.View.Channels.NextSection()
+		termui.Render(ctx.View.Channels)
+
+		scrollTimer = time.NewTimer(time.Second / 4)
+		<-scrollTimer.C
+
+		actionChangeChannel(ctx)
+	}()
+}
+
+// actionToggleSectionChannels collapses or expands the section the cursor is
+// in, debouncing the channel change like the other cursor moves.
+func actionToggleSectionChannels(ctx *context.AppContext) {
+	go func() {
+		if scrollTimer != nil {
+			scrollTimer.Stop()
+		}
+
+		ctx.View.Channels.ToggleCurrentSection()
+		termui.Render(ctx.View.Channels)
+
+		scrollTimer = time.NewTimer(time.Second / 4)
+		<-scrollTimer.C
+
+		actionChangeChannel(ctx)
+	}()
+}
+
+// actionExpandAllChannels expands every collapsed section.
+func actionExpandAllChannels(ctx *context.AppContext) {
+	go func() {
+		if scrollTimer != nil {
+			scrollTimer.Stop()
+		}
+
+		ctx.View.Channels.ExpandAll()
+		termui.Render(ctx.View.Channels)
+
+		scrollTimer = time.NewTimer(time.Second / 4)
+		<-scrollTimer.C
+
+		actionChangeChannel(ctx)
+	}()
+}
+
+// actionPrevSectionChannels jumps to the first item of the previous section.
+func actionPrevSectionChannels(ctx *context.AppContext) {
+	go func() {
+		if scrollTimer != nil {
+			scrollTimer.Stop()
+		}
+
+		ctx.View.Channels.PrevSection()
+		termui.Render(ctx.View.Channels)
+
+		scrollTimer = time.NewTimer(time.Second / 4)
+		<-scrollTimer.C
+
+		actionChangeChannel(ctx)
+	}()
+}
+
 func actionMoveCursorTopChannels(ctx *context.AppContext) {
 	ctx.View.Channels.MoveCursorTop()
 	actionChangeChannel(ctx)
@@ -507,6 +567,12 @@ func actionJumpChannels(ctx *context.AppContext) {
 }
 
 func actionChangeChannel(ctx *context.AppContext) {
+	// Never try to load a section header row: its ID isn't a Slack channel
+	// and the failed history call would exit the app.
+	if ctx.View.Channels.GetSelectedChannel().IsHeader() {
+		return
+	}
+
 	// Clear messages from Chat pane
 	ctx.View.Chat.ClearMessages()
 
@@ -571,6 +637,11 @@ func actionChangeChannel(ctx *context.AppContext) {
 
 	// Set focus, necessary to know when replying to thread or chat
 	ctx.Focus = context.ChatFocus
+
+	// Record this channel at the top of the Recently section and redraw the
+	// rail to reflect the new ordering.
+	ctx.View.Channels.MarkRecentlyOpened(channelItem.ID)
+	termui.Render(ctx.View.Channels)
 }
 
 func actionChangeThread(ctx *context.AppContext) {
@@ -651,8 +722,8 @@ func actionMoveCursorDownThreads(ctx *context.AppContext) {
 
 // actionNewMessage will set the new message indicator for a channel, and
 // if configured will also display a desktop notification
-func actionNewMessage(ctx *context.AppContext, ev *slack.MessageEvent) {
-	ctx.View.Channels.MarkAsUnread(ev.Channel)
+func actionNewMessage(ctx *context.AppContext, channelID, text string) {
+	ctx.View.Channels.MarkAsUnread(channelID)
 	termui.Render(ctx.View.Channels)
 
 	// Terminal bell
@@ -660,17 +731,12 @@ func actionNewMessage(ctx *context.AppContext, ev *slack.MessageEvent) {
 
 	// Desktop notification
 	if ctx.Config.Notify == config.NotifyMention {
-		if isMention(ctx, ev) {
-			createNotifyMessage(ctx, ev)
+		if isMention(ctx, channelID, text) {
+			createNotifyMessage(ctx, channelID)
 		}
 	} else if ctx.Config.Notify == config.NotifyAll {
-		createNotifyMessage(ctx, ev)
+		createNotifyMessage(ctx, channelID)
 	}
-}
-
-func actionSetPresence(ctx *context.AppContext, channelID string, presence string) {
-	ctx.View.Channels.SetPresence(channelID, presence)
-	termui.Render(ctx.View.Channels)
 }
 
 // actionPresenceAll will set the presence of the user list. Because the
@@ -734,7 +800,7 @@ func getKeyString(e termbox.Event) string {
 
 		if e.Key <= 0x7F {
 			pre = "C-"
-			k = string('a' - 1 + int(e.Key))
+			k = string(rune('a' - 1 + int(e.Key)))
 			kmap := map[termbox.Key][2]string{
 				termbox.KeyCtrlSpace:     {"C-", "<space>"},
 				termbox.KeyBackspace:     {"", "<backspace>"},
@@ -759,8 +825,8 @@ func getKeyString(e termbox.Event) string {
 
 // isMention check if the message event either contains a
 // mention or is posted on an IM channel.
-func isMention(ctx *context.AppContext, ev *slack.MessageEvent) bool {
-	channel := ctx.View.Channels.ChannelItems[ctx.View.Channels.FindChannel(ev.Channel)]
+func isMention(ctx *context.AppContext, channelID, text string) bool {
+	channel := ctx.View.Channels.ChannelItems[ctx.View.Channels.FindChannel(channelID)]
 
 	if channel.Type == components.ChannelTypeIM {
 		return true
@@ -770,7 +836,7 @@ func isMention(ctx *context.AppContext, ev *slack.MessageEvent) bool {
 	//	<@U12345|erroneousboat>
 	// 	<@U12345>
 	r := regexp.MustCompile(`\<@(\w+\|*\w+)\>`)
-	matches := r.FindAllString(ev.Text, -1)
+	matches := r.FindAllString(text, -1)
 	for _, match := range matches {
 		if strings.Contains(match, ctx.Service.CurrentUserID) {
 			return true
@@ -780,7 +846,7 @@ func isMention(ctx *context.AppContext, ev *slack.MessageEvent) bool {
 	return false
 }
 
-func createNotifyMessage(ctx *context.AppContext, ev *slack.MessageEvent) {
+func createNotifyMessage(ctx *context.AppContext, channelID string) {
 	go func() {
 		if notifyTimer != nil {
 			notifyTimer.Stop()
@@ -791,7 +857,7 @@ func createNotifyMessage(ctx *context.AppContext, ev *slack.MessageEvent) {
 		<-notifyTimer.C
 
 		var message string
-		channel := ctx.View.Channels.ChannelItems[ctx.View.Channels.FindChannel(ev.Channel)]
+		channel := ctx.View.Channels.ChannelItems[ctx.View.Channels.FindChannel(channelID)]
 		switch channel.Type {
 		case components.ChannelTypeChannel:
 			message = fmt.Sprintf("Message received on channel: %s", channel.Name)
